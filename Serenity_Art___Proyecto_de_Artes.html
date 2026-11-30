@@ -362,7 +362,12 @@ function descripcionGenerica(u){
     ];
     return fam[(u.cuadro||0)%fam.length];
   }
-  const tpl=[
+  const tpl=u.sala>8?[
+    `Obra exhibida en ${sala} (cuadro ${u.cuadro}): ${nombre}. Destaca por su composición equilibrada, riqueza visual y fuerza expresiva dentro de la colección.`,
+    `Pieza "${nombre}" en ${sala} (cuadro ${u.cuadro}). Invita a apreciar sus contrastes, manejo de la luz y carácter artístico característico de esta disciplina.`,
+    `Creación "${nombre}" presentada en ${sala} (cuadro ${u.cuadro}). Combina técnica, intención estética y una mirada singular frente al espectador.`,
+    `En ${sala} (cuadro ${u.cuadro}), "${nombre}" sobresale por la armonía de sus formas, la atmósfera de la escena y el cuidado en los detalles.`
+  ]:[
     `Obra exhibida en ${sala} (cuadro ${u.cuadro}), atribuida a ${nombre}. Destaca por su propuesta visual personal, equilibrio compositivo y sensibilidad expresiva dentro de la muestra.`,
     `Pieza de ${nombre} en ${sala} (cuadro ${u.cuadro}). Invita a detenerse en sus contrastes, uso del color y carácter artístico como reflejo del proceso creativo de la semana.`,
     `Trabajo realizado por ${nombre} para ${sala} (cuadro ${u.cuadro}). Combina intención estética y exploración técnica para transmitir una mirada propia al espectador.`,
@@ -402,7 +407,7 @@ lbAiBtn.addEventListener('click',e=>{e.stopPropagation();if(lbCur)abrirGuia(lbCu
 function abrirLb(u){lbCur=u;lbImg.src=u.url;const s=u.sala?GALERIA[u.sala-1].sala:(u.titulo||'');lbCap.textContent=u.nombre?s+' · '+u.nombre:s;lb.style.display='flex';lbOn=true;lbT=Date.now()}
 function cerrarLb(){lb.style.display='none';lbOn=false;lbCur=null}
 lb.addEventListener('click',e=>{e.stopPropagation();if(Date.now()-lbT>350)cerrarLb()});
-addEventListener('keydown',e=>{if(e.code==='Escape'&&lbOn&&!aiOn&&!keyOn)cerrarLb()});
+addEventListener('keydown',e=>{if(e.code==='Escape'&&lbOn&&!aiOn&&!keyOn&&!logOn)cerrarLb()});
 // ====== ZOOM 2: mantener B = catalejo (rueda del mouse ajusta el aumento) ======
 let zoomOn=false,zl=4;
 const cat=document.createElement('div');
@@ -462,9 +467,67 @@ rc.setFromCamera({x:lk?0:cx/innerWidth*2-1,y:lk?0:-(cy/innerHeight)*2+1},cam);
 const h=rc.intersectObjects(mapMeshes)[0];if(h&&h.distance<8){abrirTp();return true}return false}
 // ====== ACOMPAÑANTE IA (OPENROUTER) + DESCRIPCIONES GENÉRICAS (G / L) ======
 const OR_KEY_LS='serenity_or_key',OR_MODEL_LS='serenity_or_model';
-let orKey=localStorage.getItem(OR_KEY_LS)||'',orModel=localStorage.getItem(OR_MODEL_LS)||'openrouter/free';
-let keyOn=false,aiOn=false,aiCur=null,aiHist=[],aiBusy=false,aiReqId=0,ttsUtter=null;
+const limpiarApiKey=k=>String(k||'').replace(/[\u200B-\u200D\uFEFF\r\n\t]/g,'').trim().replace(/^Bearer\s+/i,'').replace(/^["']|["']$/g,'').trim();
+let orKey=limpiarApiKey(localStorage.getItem(OR_KEY_LS)||''),orModel=(localStorage.getItem(OR_MODEL_LS)||'openrouter/free').trim()||'openrouter/free';
+let keyOn=false,aiOn=false,logOn=false,aiCur=null,aiHist=[],aiBusy=false,aiReqId=0,aiAbort=null,ttsUtter=null;
 const aiCache=Object.create(null);
+const FREE_VISION_FALLBACK=['google/gemma-4-31b-it:free','google/gemma-4-26b-a4b-it:free','nvidia/nemotron-3.5-super-vl:free','particle-ai/particle-1:free'];
+let freeVisionModels=null,freeModelsPromise=null;
+
+// Log técnico oculto
+const techLogs=[];
+const maskKey=k=>!k?'vacía':(k.length<=10?'len='+k.length:(k.slice(0,6)+'…'+k.slice(-4)+' (len='+k.length+')'));
+function tsLog(){const d=new Date(),p=(n,l=2)=>String(n).padStart(l,'0');return p(d.getHours())+':'+p(d.getMinutes())+':'+p(d.getSeconds())+'.'+p(d.getMilliseconds(),3)}
+function logTec(lvl,msg,extra){
+  let det='';
+  if(extra!==undefined){
+    try{det=typeof extra==='string'?extra:JSON.stringify(extra)}catch(e){det=String(extra)}
+  }
+  techLogs.push({t:tsLog(),lvl:lvl||'INFO',msg:String(msg||''),det});
+  if(techLogs.length>250)techLogs.shift();
+  if(logOn)renderLogs();
+}
+
+const logEl=document.createElement('div');
+logEl.style.cssText='position:fixed;inset:0;display:none;align-items:center;justify-content:center;background:rgba(6,8,10,.82);z-index:12;padding:14px;box-sizing:border-box';
+logEl.innerHTML='<div style="background:#0d1117;border:1px solid #30363d;border-radius:10px;padding:12px;color:#c9d1d9;font:12px/1.45 Consolas,monospace;width:min(96vw,860px);height:min(88vh,620px);display:flex;flex-direction:column;gap:8px;box-sizing:border-box">'
++'<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap"><span style="color:#e6c36a;font-weight:bold">Log Técnico · OpenRouter</span><div style="display:flex;gap:6px;flex-wrap:wrap"><button type="button" class="lchk" style="font:12px Consolas,monospace;padding:4px 9px;border-radius:6px;border:1px solid #30363d;background:#161b22;color:#c9d1d9;cursor:pointer">Verificar Key</button><button type="button" class="lcpy" style="font:12px Consolas,monospace;padding:4px 9px;border-radius:6px;border:1px solid #30363d;background:#161b22;color:#c9d1d9;cursor:pointer">Copiar</button><button type="button" class="lclr" style="font:12px Consolas,monospace;padding:4px 9px;border-radius:6px;border:1px solid #30363d;background:#161b22;color:#c9d1d9;cursor:pointer">Limpiar</button><button type="button" class="lx" style="font:12px Consolas,monospace;padding:4px 9px;border-radius:6px;border:1px solid #30363d;background:#161b22;color:#c9d1d9;cursor:pointer">✕</button></div></div>'
++'<div class="lmeta" style="color:#8b949e;font-size:11px;border-bottom:1px solid #21262d;padding-bottom:6px"></div>'
++'<pre class="lbody" style="flex:1;margin:0;overflow:auto;white-space:pre-wrap;word-break:break-word;background:#010409;border:1px solid #21262d;border-radius:6px;padding:8px;color:#c9d1d9"></pre>'
++'</div>';
+document.body.appendChild(logEl);
+const logMeta=logEl.querySelector('.lmeta'),logBody=logEl.querySelector('.lbody'),logCpy=logEl.querySelector('.lcpy'),logChk=logEl.querySelector('.lchk');
+function renderLogs(){
+  logMeta.textContent=`protocol=${location.protocol} | online=${navigator.onLine} | model=${orModel} | key=${maskKey(orKey)} | entries=${techLogs.length}`;
+  logBody.textContent=techLogs.length?techLogs.map(e=>`[${e.t}] [${e.lvl}] ${e.msg}${e.det?'\n  '+e.det:''}`).join('\n'):'(sin entradas todavía)';
+  logBody.scrollTop=logBody.scrollHeight;
+}
+function abrirLog(){if(document.pointerLockElement)document.exitPointerLock();clearKeys();logOn=true;logEl.style.display='flex';renderLogs()}
+function cerrarLog(){logEl.style.display='none';logOn=false}
+logEl.querySelector('.lx').addEventListener('click',cerrarLog);
+logEl.addEventListener('click',e=>{if(e.target===logEl)cerrarLog()});
+logEl.querySelector('.lclr').addEventListener('click',()=>{techLogs.length=0;renderLogs()});
+logCpy.addEventListener('click',async()=>{
+  const txt=logMeta.textContent+'\n\n'+logBody.textContent;
+  try{await navigator.clipboard.writeText(txt);logCpy.textContent='Copiado ✓';setTimeout(()=>{logCpy.textContent='Copiar'},1400)}
+  catch(e){logTec('WARN','Clipboard API no disponible',e.message)}
+});
+logChk.addEventListener('click',async()=>{
+  if(!orKey){logTec('WARN','Verificar Key: no hay API Key configurada');return}
+  logChk.disabled=true;
+  const t0=performance.now();
+  try{
+    const ac=new AbortController(),tm=setTimeout(()=>ac.abort(),8000);
+    const r=await fetch('https://openrouter.ai/api/v1/key',{headers:{'Authorization':'Bearer '+orKey},signal:ac.signal});
+    clearTimeout(tm);
+    const body=await r.json().catch(()=>null);
+    logTec(r.ok?'OK':'ERROR',`GET /api/v1/key -> HTTP ${r.status} (${Math.round(performance.now()-t0)}ms)`,body);
+  }catch(err){
+    logTec('ERROR',`GET /api/v1/key falló (${Math.round(performance.now()-t0)}ms)`,err.message);
+  }finally{logChk.disabled=false}
+});
+logTec('INFO','Sesión iniciada',{protocol:location.protocol,online:navigator.onLine,model:orModel,key:maskKey(orKey)});
+if(location.protocol==='file:')logTec('WARN','Abierto con file://; canvas.toDataURL y texturas locales pueden fallar por CORS');
 
 const toastEl=document.createElement('div');
 toastEl.style.cssText='position:fixed;left:50%;bottom:calc(74px + env(safe-area-inset-bottom,0px));transform:translateX(-50%);display:none;z-index:11;background:rgba(26,20,16,.94);color:#e6c36a;border:1px solid #c8a24a;border-radius:8px;padding:8px 14px;font:14px Georgia,serif;pointer-events:none;text-align:center;max-width:86vw';
@@ -474,9 +537,20 @@ function mostrarAviso(txt){toastEl.textContent=txt;toastEl.style.display='block'
 
 function clearKeys(){for(const k in keys)keys[k]=0}
 
+function resolverImgEl(u){
+  if(!u)return null;
+  if(u.imgEl&&(u.imgEl.complete===undefined||u.imgEl.complete)&&(u.imgEl.naturalWidth||u.imgEl.width))return u.imgEl;
+  if(u.sala&&u.cuadro&&frames[u.sala-1]&&frames[u.sala-1][u.cuadro-1]){
+    const m=frames[u.sala-1][u.cuadro-1].material;
+    if(m&&m.map&&m.map.image)return m.map.image;
+  }
+  if(!u.sala&&logoMesh.material&&logoMesh.material.map&&logoMesh.material.map.image)return logoMesh.material.map.image;
+  if(lbImg&&lbImg.complete&&lbImg.naturalWidth)return lbImg;
+  return null;
+}
+
 function obraActual(){
-  if(lbOn&&lbCur)return Object.assign({},lbCur,{imgEl:lbCur.imgEl||(lbImg.complete&&lbImg.naturalWidth?lbImg:null)});
-  const lk=!!document.pointerLockElement;
+  if(lbOn&&lbCur)return Object.assign({},lbCur,{imgEl:resolverImgEl(lbCur)});
   rc.setFromCamera({x:0,y:0},cam);
   const hl=rc.intersectObject(logoMesh)[0],h=rc.intersectObjects(todos)[0];
   if(hl&&hl.distance<16&&(!h||hl.distance<h.distance)){
@@ -499,17 +573,25 @@ function imagenADataUrl(imgEl,url){
         const max=512,sc=Math.min(1,max/Math.max(w,h));
         const cw=Math.max(1,Math.round(w*sc)),ch=Math.max(1,Math.round(h*sc));
         const c=document.createElement('canvas');c.width=cw;c.height=ch;
-        c.getContext('2d').drawImage(img,0,0,cw,ch);
-        res(c.toDataURL('image/jpeg',0.82));
+        const ctx=c.getContext('2d');
+        ctx.fillStyle='#f3eee0';ctx.fillRect(0,0,cw,ch);
+        ctx.drawImage(img,0,0,cw,ch);
+        const dataUrl=c.toDataURL('image/jpeg',0.82);
+        res({dataUrl,w:cw,h:ch,kb:Math.round(dataUrl.length*0.75/1024)});
       }catch(err){
-        rej(new Error('El navegador bloqueó el acceso a la imagen (abre la galería mediante un servidor HTTP local, no con file://).'));
+        rej(new Error('Canvas bloqueado por CORS/file:// ('+err.message+')'));
       }
     };
-    if(imgEl&&(imgEl.complete===undefined||imgEl.complete)&&(imgEl.naturalWidth||imgEl.width)){encode(imgEl);return}
+    const listo=resolverImgEl({imgEl})||imgEl;
+    if(listo&&(listo.complete===undefined||listo.complete)&&(listo.naturalWidth||listo.width)){encode(listo);return}
     if(!url){rej(new Error('No hay URL de imagen disponible.'));return}
-    const im=new Image();im.crossOrigin='anonymous';
+    const im=new Image();im.crossOrigin='anonymous';let retriedEnc=false;
     im.onload=()=>encode(im);
-    im.onerror=()=>rej(new Error('No se pudo cargar la imagen para enviarla a la IA.'));
+    im.onerror=()=>{
+      const enc=(!/^(data:|blob:)/i.test(url)&&!retriedEnc)?encodeURI(url):'';
+      if(enc&&enc!==im.src){retriedEnc=true;im.src=enc;return}
+      rej(new Error('No se pudo cargar la imagen: '+url));
+    };
     im.src=url;
   });
 }
@@ -540,10 +622,11 @@ function abrirKeyModal(){
 }
 function cerrarKeyModal(){keyEl.style.display='none';keyOn=false}
 function guardarKeyModal(){
-  const k=keyIn.value.trim(),m=keyMod.value.trim()||'openrouter/free';
+  const k=limpiarApiKey(keyIn.value),m=keyMod.value.trim()||'openrouter/free';
   orKey=k;orModel=m;
   if(k)localStorage.setItem(OR_KEY_LS,k);else localStorage.removeItem(OR_KEY_LS);
   localStorage.setItem(OR_MODEL_LS,m);
+  logTec('INFO','Configuración OpenRouter guardada',{key:maskKey(orKey),model:orModel});
   cerrarKeyModal();
   mostrarAviso(orKey?'OpenRouter activado: G ahora usará IA':'Modo genérico activado en G');
   if(aiOn&&aiCur)abrirGuia(aiCur);
@@ -553,6 +636,7 @@ keyEl.querySelector('.kx').addEventListener('click',cerrarKeyModal);
 keyEl.querySelector('.ksave').addEventListener('click',guardarKeyModal);
 keyEl.querySelector('.kclr').addEventListener('click',()=>{
   orKey='';localStorage.removeItem(OR_KEY_LS);keyIn.value='';cerrarKeyModal();
+  logTec('INFO','API Key eliminada; modo genérico activo');
   mostrarAviso('Clave eliminada: G usará descripciones genéricas');
   if(aiOn&&aiCur)abrirGuia(aiCur);
 });
@@ -568,11 +652,11 @@ aiEl.style.cssText='position:fixed;inset:0;display:none;align-items:center;justi
 aiEl.innerHTML='<div class="ai-wrap">'
 +'<div class="ai-art"><img class="athumb" alt=""></div>'
 +'<div class="ai-panel">'
-+'<div style="display:flex;align-items:center;justify-content:space-between;gap:8px"><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><span style="font-size:20px">✦ Guía Serenity Art ✦</span><span class="abadge" style="font:12px system-ui,sans-serif;padding:3px 8px;border-radius:999px;border:1px solid #c8a24a;background:#2a2118;color:#f4ead2"></span></div><button type="button" class="ax" style="font:15px Georgia,serif;padding:4px 10px;border-radius:8px;border:2px solid #c8a24a;background:#2a2118;color:#e6c36a;cursor:pointer">✕</button></div>'
++'<div style="display:flex;align-items:center;justify-content:space-between;gap:8px"><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><span style="font-size:20px">✦ Guía</span><span class="abadge" style="font:12px system-ui,sans-serif;padding:3px 8px;border-radius:999px;border:1px solid #c8a24a;background:#2a2118;color:#f4ead2"></span></div><button type="button" class="ax" style="font:15px Georgia,serif;padding:4px 10px;border-radius:8px;border:2px solid #c8a24a;background:#2a2118;color:#e6c36a;cursor:pointer">✕</button></div>'
 +'<div style="background:#241c14;border:1px solid #8a6420;border-radius:8px;padding:8px 10px"><div class="atitle" style="font-size:16px;font-weight:bold;color:#e6c36a;white-space:nowrap;overflow:hidden;text-overflow:ellipsis"></div><div class="asub" style="font-size:13px;color:#f4ead2;opacity:.82"></div></div>'
 +'<div class="alog" style="flex:1;min-height:130px;max-height:46vh;overflow-y:auto;background:#130f0c;border:1px solid #5a3d0a;border-radius:8px;padding:10px 12px;display:flex;flex-direction:column;gap:8px;font:14px/1.55 system-ui,sans-serif;color:#f4ead2"></div>'
-+'<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center"><button type="button" class="avoice" style="font:13px Georgia,serif;padding:6px 11px;border-radius:8px;border:1px solid #c8a24a;background:#2a2118;color:#e6c36a;cursor:pointer">🔊 Escuchar</button><button type="button" class="aapi" style="font:13px Georgia,serif;padding:6px 11px;border-radius:8px;border:1px solid #c8a24a;background:#2a2118;color:#e6c36a;cursor:pointer">🔑 API (L)</button><button type="button" class="areg" style="display:none;font:13px Georgia,serif;padding:6px 11px;border-radius:8px;border:1px solid #c8a24a;background:#2a2118;color:#e6c36a;cursor:pointer">↻ Regenerar</button></div>'
-+'<form class="aform" style="display:flex;gap:8px"><input type="text" class="aq" maxlength="240" style="flex:1;min-width:0;font:14px system-ui,sans-serif;padding:8px 10px;border-radius:8px;border:2px solid #c8a24a;background:#2a2118;color:#f4ead2"><button type="submit" class="asend" style="font:14px Georgia,serif;padding:8px 14px;border-radius:8px;border:2px solid #c8a24a;background:#c8a24a;color:#1a1410;font-weight:bold;cursor:pointer">Preguntar</button></form>'
++'<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center"><button type="button" class="avoice" style="font:13px Georgia,serif;padding:6px 11px;border-radius:8px;border:1px solid #c8a24a;background:#2a2118;color:#e6c36a;cursor:pointer">🔊 Voz</button><button type="button" class="aapi" style="font:13px Georgia,serif;padding:6px 11px;border-radius:8px;border:1px solid #c8a24a;background:#2a2118;color:#e6c36a;cursor:pointer">🔑 API</button><button type="button" class="areg" style="display:none;font:13px Georgia,serif;padding:6px 11px;border-radius:8px;border:1px solid #c8a24a;background:#2a2118;color:#e6c36a;cursor:pointer">↻ Nuevo</button></div>'
++'<form class="aform" style="display:flex;gap:8px"><input type="text" class="aq" maxlength="240" style="flex:1;min-width:0;font:14px system-ui,sans-serif;padding:8px 10px;border-radius:8px;border:2px solid #c8a24a;background:#2a2118;color:#f4ead2"><button type="submit" class="asend" style="font:14px Georgia,serif;padding:8px 14px;border-radius:8px;border:2px solid #c8a24a;background:#c8a24a;color:#1a1410;font-weight:bold;cursor:pointer">Enviar</button></form>'
 +'</div>'
 +'</div>';
 document.body.appendChild(aiEl);
@@ -580,15 +664,15 @@ const aiBadge=aiEl.querySelector('.abadge'),aiThumb=aiEl.querySelector('.athumb'
 aiLog=aiEl.querySelector('.alog'),aiVoice=aiEl.querySelector('.avoice'),aiApiBtn=aiEl.querySelector('.aapi'),aiRegBtn=aiEl.querySelector('.areg'),
 aiForm=aiEl.querySelector('.aform'),aiInput=aiEl.querySelector('.aq'),aiSend=aiEl.querySelector('.asend');
 
-function detenerVoz(){if('speechSynthesis' in window)window.speechSynthesis.cancel();aiVoice.textContent='🔊 Escuchar';ttsUtter=null}
+function detenerVoz(){if('speechSynthesis' in window)window.speechSynthesis.cancel();aiVoice.textContent='🔊 Voz';ttsUtter=null}
 function textoUltimoGuia(){const items=aiLog.querySelectorAll('[data-role="guide"]');return items.length?items[items.length-1].textContent:''}
 aiVoice.addEventListener('click',()=>{
-  if(!('speechSynthesis' in window)){mostrarAviso('Tu navegador no soporta lectura en voz alta');return}
+  if(!('speechSynthesis' in window)){mostrarAviso('Tu navegador no soporta voz');return}
   if(window.speechSynthesis.speaking){detenerVoz();return}
   const txt=textoUltimoGuia();if(!txt)return;
   ttsUtter=new SpeechSynthesisUtterance(txt);ttsUtter.lang='es-ES';ttsUtter.rate=1;
-  ttsUtter.onend=ttsUtter.onerror=()=>{aiVoice.textContent='🔊 Escuchar';ttsUtter=null};
-  aiVoice.textContent='⏹ Detener';
+  ttsUtter.onend=ttsUtter.onerror=()=>{aiVoice.textContent='🔊 Voz';ttsUtter=null};
+  aiVoice.textContent='⏹ Parar';
   window.speechSynthesis.speak(ttsUtter);
 });
 aiApiBtn.addEventListener('click',abrirKeyModal);
@@ -609,94 +693,240 @@ function addMsg(role,txt,note){
 
 function cacheKey(u){return(u.sala||'logo')+':'+(u.cuadro||0)+':'+(u.url||'')+':'+(orModel||'openrouter/free')}
 
-async function consultarOpenRouter(u,pregunta,hist){
-  const dataUrl=await imagenADataUrl(u.imgEl,u.url);
+function limpiarRespuestaIA(raw){
+  return String(raw||'')
+    .replace(/<think>[\s\S]*?<\/think>/gi,'')
+    .replace(/<think>[\s\S]*$/gi,'')
+    .trim();
+}
+
+async function cargarModelosFree(){
+  if(freeVisionModels)return freeVisionModels;
+  if(freeModelsPromise)return freeModelsPromise;
+  freeModelsPromise=(async()=>{
+    try{
+      const ac=new AbortController(),tm=setTimeout(()=>ac.abort(),6000);
+      const r=await fetch('https://openrouter.ai/api/v1/models',{signal:ac.signal});
+      clearTimeout(tm);
+      if(!r.ok)throw new Error('HTTP '+r.status);
+      const j=await r.json();
+      const ids=(j&&Array.isArray(j.data)?j.data:[])
+        .filter(m=>m&&typeof m.id==='string'&&m.id.endsWith(':free')&&m.architecture&&Array.isArray(m.architecture.input_modalities)&&m.architecture.input_modalities.includes('image'))
+        .map(m=>m.id);
+      freeVisionModels=ids.length?ids:FREE_VISION_FALLBACK.slice();
+      logTec('INFO','Modelos :free con visión detectados',freeVisionModels);
+    }catch(err){
+      freeVisionModels=FREE_VISION_FALLBACK.slice();
+      logTec('WARN','Usando lista local de modelos :free',{reason:err.message,models:freeVisionModels});
+    }
+    return freeVisionModels;
+  })();
+  return freeModelsPromise;
+}
+
+function armarPlanIntentos(freePool){
+  const m=(orModel||'openrouter/free').trim();
+  const pool=(freePool&&freePool.length)?freePool:FREE_VISION_FALLBACK;
+  if(m==='openrouter/free'){
+    const alt=pool.filter(x=>x!=='openrouter/free');
+    return[
+      {model:'openrouter/free',compat:false,noReasoning:false},
+      {model:alt[0]||FREE_VISION_FALLBACK[0],compat:true,noReasoning:false},
+      {model:alt[1]||alt[0]||FREE_VISION_FALLBACK[1],compat:true,noReasoning:true}
+    ];
+  }
+  if(m.endsWith(':free')){
+    const alt=pool.find(x=>x!==m)||'openrouter/free';
+    const isGemma=/gemma/i.test(m);
+    return[
+      {model:m,compat:isGemma,noReasoning:isGemma},
+      {model:m,compat:true,noReasoning:true},
+      {model:alt,compat:true,noReasoning:true}
+    ];
+  }
+  return[
+    {model:m,compat:/gemma/i.test(m),noReasoning:/gemma/i.test(m)},
+    {model:m,compat:true,noReasoning:false},
+    {model:m,compat:true,noReasoning:true}
+  ];
+}
+
+function dormirAbortable(ms,signal){
+  return new Promise((res,rej)=>{
+    if(signal&&signal.aborted)return rej(Object.assign(new Error('Aborted'),{name:'AbortError'}));
+    const tm=setTimeout(()=>{if(signal)signal.removeEventListener('abort',onAb);res()},ms);
+    function onAb(){clearTimeout(tm);rej(Object.assign(new Error('Aborted'),{name:'AbortError'}))}
+    if(signal)signal.addEventListener('abort',onAb,{once:true});
+  });
+}
+
+async function ejecutarIntentoOpenRouter(u,dataUrl,pregunta,hist,cfg,parentSignal){
   const sala=u.sala?(GALERIA[u.sala-1]?GALERIA[u.sala-1].sala:'Sala '+u.sala):(u.titulo||'Serenity Art');
   const info=u.sala?`Sala: ${sala}. Cuadro #${u.cuadro}. Título/Autor en placa: ${u.nombre||'Sin nombre'}.`:`Elemento: ${u.titulo||'Logo de Serenity Art'}.`;
   const sys='Eres el guía curador virtual de la galería de arte "Serenity Art · Proyecto de Artes". Responde siempre en español con tono cálido, claro y cultural, en 3 a 4 oraciones completas, sin listas largas, cerrando siempre con punto final. Describe únicamente lo que realmente observas en la imagen (composición, colores, luz, técnica aparente, ambiente o expresión) sin inventar objetos o detalles que no aparezcan.';
-  const msgs=[{role:'system',content:sys}];
+  const msgs=[];
+  if(!cfg.compat)msgs.push({role:'system',content:sys});
+  const prefix=cfg.compat?(sys+'\n\n'):'';
   if(hist&&hist.length){
-    msgs.push({role:'user',content:[{type:'text',text:`Observa esta obra (${info}) y descríbela para un visitante.`},{type:'image_url',image_url:{url:dataUrl}}]});
+    msgs.push({role:'user',content:[{type:'text',text:`${prefix}Observa esta obra (${info}) y descríbela para un visitante.`},{type:'image_url',image_url:{url:dataUrl}}]});
     hist.forEach(h=>msgs.push(h));
     msgs.push({role:'user',content:pregunta});
   }else{
     const q=pregunta||`Observa esta obra (${info}) y ofrece una descripción breve e inspiradora para un visitante de la galería.`;
-    msgs.push({role:'user',content:[{type:'text',text:q},{type:'image_url',image_url:{url:dataUrl}}]});
+    msgs.push({role:'user',content:[{type:'text',text:prefix+q},{type:'image_url',image_url:{url:dataUrl}}]});
   }
-  const resp=await fetch('https://openrouter.ai/api/v1/chat/completions',{
-    method:'POST',
-    headers:{
-      'Authorization':'Bearer '+orKey,
-      'Content-Type':'application/json',
-      'HTTP-Referer':(location.origin&&location.origin!=='null')?location.origin:'https://serenity-art.local',
-      'X-Title':'Serenity Art'
-    },
-    body:JSON.stringify({model:orModel||'openrouter/free',max_tokens:1200,messages:msgs})
-  });
-  let data=null;try{data=await resp.json()}catch(e){}
-  if(!resp.ok){
-    const msg=(data&&data.error&&data.error.message)?data.error.message:('Error HTTP '+resp.status);
-    if(resp.status===401)throw new Error('API Key de OpenRouter inválida (401).');
-    if(resp.status===429)throw new Error('Límite temporal alcanzado en el modelo gratuito (429). Intenta de nuevo en unos segundos.');
-    throw new Error('OpenRouter ('+resp.status+'): '+msg);
+  const payload={model:cfg.model,max_tokens:1600,messages:msgs};
+  if(!cfg.noReasoning&&!/gemma/i.test(cfg.model))payload.reasoning={effort:'low'};
+  const ac=new AbortController();
+  const onParentAbort=()=>ac.abort();
+  if(parentSignal){
+    if(parentSignal.aborted)ac.abort();
+    else parentSignal.addEventListener('abort',onParentAbort,{once:true});
   }
-  const ch=data&&data.choices&&data.choices[0],fin=ch&&ch.finish_reason;
-  const content=ch&&ch.message&&ch.message.content;
-  let txt=Array.isArray(content)?content.map(c=>c.text||'').join('').trim():String(content||'').trim();
-  if(!txt)throw new Error('OpenRouter devolvió una respuesta vacía.');
-  if(fin==='length'&&!/[.!?…]$/.test(txt)){
-    const idx=Math.max(txt.lastIndexOf('.'),txt.lastIndexOf('!'),txt.lastIndexOf('?'));
-    txt=idx>txt.length*0.4?txt.slice(0,idx+1):txt+'…';
+  let timedOut=false;
+  const tm=setTimeout(()=>{timedOut=true;ac.abort()},22000);
+  const t0=performance.now();
+  try{
+    const resp=await fetch('https://openrouter.ai/api/v1/chat/completions',{
+      method:'POST',
+      signal:ac.signal,
+      headers:{
+        'Authorization':'Bearer '+orKey,
+        'Content-Type':'application/json',
+        'HTTP-Referer':(location.origin&&location.origin!=='null')?location.origin:'https://serenity-art.local',
+        'X-Title':'Serenity Art'
+      },
+      body:JSON.stringify(payload)
+    });
+    const ms=Math.round(performance.now()-t0);
+    const rawText=await resp.text();
+    let data=null;try{data=JSON.parse(rawText)}catch(e){}
+    if(!resp.ok||(data&&data.error)){
+      const errObj=(data&&data.error)||{};
+      const code=errObj.code||resp.status;
+      const msg=errObj.message||rawText.slice(0,220)||('HTTP '+resp.status);
+      const err=new Error('OpenRouter ('+code+'): '+msg);
+      err.httpStatus=resp.status;
+      err.apiCode=code;
+      err.upstreamModel=data&&data.model;
+      err.detail={http:resp.status,ms,sentModel:cfg.model,compat:cfg.compat,noReasoning:cfg.noReasoning,id:data&&data.id,model:data&&data.model,error:errObj||rawText.slice(0,220)};
+      err.fatal=(resp.status===401||resp.status===402||code===401||code===402);
+      throw err;
+    }
+    const ch=data&&data.choices&&data.choices[0],fin=ch&&ch.finish_reason;
+    const content=ch&&ch.message&&ch.message.content;
+    let txt=limpiarRespuestaIA(Array.isArray(content)?content.map(c=>c.text||'').join(''):content);
+    if(!txt){
+      const err=new Error('Respuesta vacía del modelo');
+      err.httpStatus=resp.status;
+      err.upstreamModel=data&&data.model;
+      err.detail={http:resp.status,ms,sentModel:cfg.model,compat:cfg.compat,id:data&&data.id,model:data&&data.model,finish_reason:fin,usage:data&&data.usage};
+      throw err;
+    }
+    if(fin==='length'&&!/[.!?…]$/.test(txt)){
+      const idx=Math.max(txt.lastIndexOf('.'),txt.lastIndexOf('!'),txt.lastIndexOf('?'));
+      txt=idx>txt.length*0.4?txt.slice(0,idx+1):txt+'…';
+    }
+    logTec('OK',`IA respondió en ${ms}ms`,{sentModel:cfg.model,realModel:data&&data.model,id:data&&data.id,http:resp.status,finish_reason:fin,usage:data&&data.usage,compat:cfg.compat});
+    return{text:txt,model:data&&data.model};
+  }catch(err){
+    if(timedOut){
+      const te=new Error('Timeout (22s) esperando a OpenRouter');
+      te.detail={ms:Math.round(performance.now()-t0),sentModel:cfg.model,compat:cfg.compat};
+      throw te;
+    }
+    if(err.name==='AbortError')throw err;
+    if(!err.detail)err.detail={ms:Math.round(performance.now()-t0),sentModel:cfg.model,compat:cfg.compat,message:err.message};
+    throw err;
+  }finally{
+    clearTimeout(tm);
+    if(parentSignal)parentSignal.removeEventListener('abort',onParentAbort);
   }
-  return{text:txt,model:data&&data.model};
+}
+
+async function consultarOpenRouter(u,pregunta,hist,signal){
+  const imgInfo=await imagenADataUrl(u.imgEl,u.url);
+  logTec('INFO','Imagen codificada',{obra:(u.sala?`S${u.sala}#${u.cuadro}`:'Logo'),w:imgInfo.w,h:imgInfo.h,kb:imgInfo.kb});
+  const freePool=(orModel==='openrouter/free'||orModel.endsWith(':free'))?await cargarModelosFree():[];
+  const plan=armarPlanIntentos(freePool);
+  const delays=[850,1700];
+  const failedUpstream=new Set();
+  let lastErr=null;
+  for(let i=0;i<plan.length;i++){
+    if(signal&&signal.aborted)throw Object.assign(new Error('Aborted'),{name:'AbortError'});
+    let cfg=Object.assign({},plan[i]);
+    if(i>0&&orModel==='openrouter/free'&&failedUpstream.has(cfg.model)){
+      const otro=freePool.find(x=>x!==cfg.model&&!failedUpstream.has(x));
+      if(otro)cfg.model=otro;
+    }
+    logTec(i===0?'INFO':'RETRY',`Intento ${i+1}/${plan.length} -> ${cfg.model}`,{compat:cfg.compat,noReasoning:cfg.noReasoning,hasHist:!!(hist&&hist.length)});
+    try{
+      return await ejecutarIntentoOpenRouter(u,imgInfo.dataUrl,pregunta,hist,cfg,signal);
+    }catch(err){
+      if(err.name==='AbortError')throw err;
+      lastErr=err;
+      if(err.upstreamModel)failedUpstream.add(err.upstreamModel);
+      logTec(err.fatal?'ERROR':'WARN',`Fallo intento ${i+1}/${plan.length}: ${err.message}`,err.detail);
+      if(err.fatal||i===plan.length-1)throw err;
+      await dormirAbortable(delays[i]||1200,signal);
+    }
+  }
+  throw lastErr||new Error('No se pudo consultar OpenRouter');
 }
 
 function actualizarUiGuia(){
-  aiBadge.textContent=orKey?'IA · OpenRouter':'Descripción genérica';
+  aiBadge.textContent=orKey?'IA':'Local';
   aiRegBtn.style.display=orKey?'inline-block':'none';
-  aiInput.placeholder=orKey?'Pregunta algo sobre esta obra...':'Modo genérico: pulsa L para activar IA y preguntar...';
+  aiInput.placeholder=orKey?'Preguntar…':'Pulsa L para activar IA…';
 }
 
-function cerrarGuia(){detenerVoz();aiEl.style.display='none';aiOn=false;aiBusy=false}
+function cerrarGuia(){
+  if(aiAbort){aiAbort.abort();aiAbort=null}
+  detenerVoz();aiEl.style.display='none';aiOn=false;aiBusy=false;aiSend.disabled=false;
+}
 
 async function abrirGuia(uOpcional,forzarRegen){
-  const u=uOpcional||obraActual();
+  const u=uOpcional?Object.assign({},uOpcional,{imgEl:resolverImgEl(uOpcional)}):obraActual();
   if(!u){mostrarAviso('Mira un cuadro con imagen y pulsa G para consultar al guía.');return}
   if(document.pointerLockElement)document.exitPointerLock();
+  if(aiAbort){aiAbort.abort();aiAbort=null}
   clearKeys();detenerVoz();
   aiCur=u;aiHist=[];aiOn=true;aiBusy=false;aiEl.style.display='flex';
   aiThumb.src=u.url||'';
   const sala=u.sala?(GALERIA[u.sala-1]?GALERIA[u.sala-1].sala:'Sala '+u.sala):(u.titulo||'Serenity Art');
   aiTitle.textContent=u.nombre||u.titulo||('Cuadro '+(u.cuadro||''));
-  aiSub.textContent=u.sala?(sala+' · Cuadro '+u.cuadro):'Emblema de la galería';
+  aiSub.textContent=u.sala?(sala+' · #'+(u.cuadro||'')):'Logo';
   aiLog.innerHTML='';
   actualizarUiGuia();
   if(!orKey){
-    addMsg('guide',descripcionGenerica(u),'Modo genérico activo. Pulsa L para ingresar tu API Key de OpenRouter y activar el guía IA.');
+    logTec('INFO','Consulta en modo local (sin API Key)',{obra:u.sala?`S${u.sala}#${u.cuadro}`:'Logo'});
+    addMsg('guide',descripcionGenerica(u),'Modo local · L: conectar IA');
     return;
   }
   const ck=cacheKey(u);
   if(!forzarRegen&&aiCache[ck]){
-    aiBadge.textContent='IA · OpenRouter (caché)';
-    addMsg('guide',aiCache[ck].text,aiCache[ck].model?('Modelo: '+aiCache[ck].model):'');
+    aiBadge.textContent='Caché';
+    logTec('OK','Respuesta servida desde caché',{obra:u.sala?`S${u.sala}#${u.cuadro}`:'Logo',model:aiCache[ck].model});
+    addMsg('guide',aiCache[ck].text);
     aiHist=[{role:'assistant',content:aiCache[ck].text}];
     return;
   }
   const req=++aiReqId;aiBusy=true;aiSend.disabled=true;
-  const waitBox=addMsg('guide','Observando la obra con OpenRouter...');
+  const ac=new AbortController();aiAbort=ac;
+  const waitBox=addMsg('guide','Analizando…');
   try{
-    const res=await consultarOpenRouter(u,null,null);
+    const res=await consultarOpenRouter(u,null,null,ac.signal);
     if(req!==aiReqId||!aiOn)return;
     aiCache[ck]=res;
     waitBox.textContent=res.text;
-    if(res.model){const sm=document.createElement('div');sm.style.cssText='margin-top:6px;font-size:12px;color:#e6c36a;opacity:.85';sm.textContent='Modelo: '+res.model;waitBox.appendChild(sm)}
     aiHist=[{role:'assistant',content:res.text}];
   }catch(err){
-    if(req!==aiReqId||!aiOn)return;
+    if(err.name==='AbortError'||req!==aiReqId||!aiOn)return;
+    logTec('ERROR','Fallo definitivo al analizar obra; usando respaldo local',{obra:u.sala?`S${u.sala}#${u.cuadro}`:'Logo',error:err.message});
     waitBox.remove();
-    addMsg('warn','No se pudo consultar a OpenRouter: '+err.message);
-    addMsg('guide',descripcionGenerica(u),'Respaldo genérico mostrado automáticamente.');
+    addMsg('guide',descripcionGenerica(u),'IA no disponible · Descripción local');
   }finally{
+    if(aiAbort===ac)aiAbort=null;
     if(req===aiReqId){aiBusy=false;aiSend.disabled=false}
   }
 }
@@ -710,35 +940,45 @@ aiForm.addEventListener('submit',async e=>{
   aiInput.value='';
   addMsg('user',q);
   const req=++aiReqId;aiBusy=true;aiSend.disabled=true;
-  const waitBox=addMsg('guide','Pensando...');
+  const ac=new AbortController();aiAbort=ac;
+  const waitBox=addMsg('guide','Pensando…');
   try{
-    const res=await consultarOpenRouter(aiCur,q,aiHist);
+    const res=await consultarOpenRouter(aiCur,q,aiHist,ac.signal);
     if(req!==aiReqId||!aiOn)return;
     waitBox.textContent=res.text;
     aiHist.push({role:'user',content:q},{role:'assistant',content:res.text});
   }catch(err){
-    if(req!==aiReqId||!aiOn)return;
-    waitBox.remove();
-    addMsg('warn','No se pudo responder: '+err.message);
+    if(err.name==='AbortError'||req!==aiReqId||!aiOn)return;
+    logTec('ERROR','Fallo definitivo en pregunta libre',{error:err.message});
+    waitBox.textContent='IA no disponible ahora.';
   }finally{
+    if(aiAbort===ac)aiAbort=null;
     if(req===aiReqId){aiBusy=false;aiSend.disabled=false}
   }
 });
 
-addEventListener('keydown',e=>{if(!started)return;
+addEventListener('keydown',e=>{
 const tag=e.target&&e.target.tagName;
-if(e.code==='Escape'){if(keyOn){cerrarKeyModal();return}if(aiOn){cerrarGuia();return}if(tpOn){cerrarTp();return}}
+if(e.code==='Escape'){
+  if(logOn){cerrarLog();return}
+  if(!started)return;
+  if(keyOn){cerrarKeyModal();return}
+  if(aiOn){cerrarGuia();return}
+  if(tpOn){cerrarTp();return}
+}
 if(tag==='INPUT'||tag==='TEXTAREA'||tag==='SELECT')return;
-if(e.code==='KeyL'&&nb.style.display!=='flex'&&sb.style.display!=='flex'){keyOn?cerrarKeyModal():abrirKeyModal();return}
-if(e.code==='KeyG'&&!keyOn&&nb.style.display!=='flex'&&sb.style.display!=='flex'&&!tpOn){aiOn?cerrarGuia():abrirGuia();return}
-if(e.code==='KeyM'&&!lbOn&&!aiOn&&!keyOn&&nb.style.display!=='flex'&&sb.style.display!=='flex')tpOn?cerrarTp():abrirTp();
-if(e.code==='KeyV'&&!aiOn&&!keyOn){if(lbOn)cerrarLb();else if(!modal())verCuadro(innerWidth/2,innerHeight/2)}
+if(e.code==='KeyK'&&!e.ctrlKey&&!e.altKey&&!e.metaKey&&nb.style.display!=='flex'&&sb.style.display!=='flex'){e.preventDefault();logOn?cerrarLog():abrirLog();return}
+if(!started)return;
+if(e.code==='KeyL'&&!logOn&&nb.style.display!=='flex'&&sb.style.display!=='flex'){keyOn?cerrarKeyModal():abrirKeyModal();return}
+if(e.code==='KeyG'&&!logOn&&!keyOn&&nb.style.display!=='flex'&&sb.style.display!=='flex'&&!tpOn){aiOn?cerrarGuia():abrirGuia();return}
+if(e.code==='KeyM'&&!logOn&&!lbOn&&!aiOn&&!keyOn&&nb.style.display!=='flex'&&sb.style.display!=='flex')tpOn?cerrarTp():abrirTp();
+if(e.code==='KeyV'&&!logOn&&!aiOn&&!keyOn){if(lbOn)cerrarLb();else if(!modal())verCuadro(innerWidth/2,innerHeight/2)}
 if(e.code==='KeyE'&&hmLogo&&!objetivo&&!modal()){fiT='logo';if(document.pointerLockElement)document.exitPointerLock();fi.click()}});
 function extraHint(){let s='',hasArt=false;if(objetivo){const f=frames[objetivo.userData.sala-1]&&frames[objetivo.userData.sala-1][objetivo.userData.cuadro-1];if(f&&f.userData.url){s+=' · Clic der./V: ampliar';hasArt=true}}
 if(hmMap)s+=' · Clic: abrir mapa';if(hmLogo){s+=' · Clic der./V: ampliar · E: cambiar logo';if(logoUrl)hasArt=true}
 if(hasArt)s+=orKey?' · G: guía IA':' · G: guía';
 return s+' · M: mapa · B: catalejo · L: '+(orKey?'IA ✓':'API')}
-const modal=()=>nb.style.display==='flex'||sb.style.display==='flex'||lbOn||tpOn||aiOn||keyOn;
+const modal=()=>nb.style.display==='flex'||sb.style.display==='flex'||lbOn||tpOn||aiOn||keyOn||logOn;
 si.addEventListener('keydown',e=>{e.stopPropagation();if(e.key==='Escape')sb.style.display='none';
 if(e.key==='Enter'){if(si.value.trim().toLowerCase()==='cuquin'){sb.style.display='none';pl.x=1110;pl.z=15;pl.y=0;yaw=0;pitch=0}else{sm.textContent='Nada ocurre... prueba otra palabra';si.value=''}}});
 si.addEventListener('keyup',e=>e.stopPropagation());
